@@ -7,9 +7,17 @@
 # ]
 # ///
 import argparse
+import io
+import json
+import plistlib
+import re
+import shutil
 import subprocess
 import struct
+import sys
+import tarfile
 import tempfile
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -17,7 +25,22 @@ import lief
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN
 
 YTTV_NEEDLE = b"yttv"
-CSP_PREFIX = b"sponsorblock.inf.re sponsor.ajay.app dearrow-thumb.ajay.app cdn.jsdelivr.net "
+CSP_PREFIX = (
+    b"sponsorblock.inf.re sponsor.ajay.app dearrow-thumb.ajay.app "
+    # TizenTube userscript sources, tried in this order by inject.js.
+    b"cdn.jsdelivr.net fastly.jsdelivr.net gcore.jsdelivr.net unpkg.com "
+)
+SUPPORTED_VERSION = "4.54.01"
+# npm package of the TizenTube userscript, built into the IPA as a fallback.
+USERSCRIPT_PACKAGE = "@foxreis/tizentube"
+NPM_REGISTRY = "https://registry.npmjs.org/"
+USERSCRIPT_CACHE = Path(__file__).with_name(".cache") / "tizentube"
+# Files appended to inject.js, in order.
+EXTRA_SCRIPTS = ["extras.js"]
+BUNDLED_PLACEHOLDER = "var runBundledUserScript = null;"
+BUNDLED_VERSION_PLACEHOLDER = "var BUNDLED_USERSCRIPT_VERSION = '';"
+# Segment added to the binary when the payload is too big for the header padding.
+PAYLOAD_SEGMENT = "__MUTUBE"
 LOG_HTML_ENTRY = b"MUTUBE_HTMLSCRIPT ra=%p\n"
 LOG_HTML_INJECT = b"MUTUBE_HTMLSCRIPT injected\n"
 LOG_CSP_ENTRY = b"MUTUBE_CSP ra=%p\n"
@@ -104,6 +127,20 @@ def disasm_one(code, va):
     return ins
 
 
+def assembler_cmd():
+    # Apple's toolchain on macOS; elsewhere any LLVM clang can assemble ARM64
+    # Mach-O objects (no SDK is needed for assembly).
+    if shutil.which("xcrun"):
+        return ["xcrun", "--sdk", "appletvos", "clang"]
+    for name in ("clang", "clang-20", "clang-19", "clang-18", "clang-17", "clang-16", "clang-15"):
+        if shutil.which(name):
+            return [name]
+    raise SystemExit(
+        "No assembler found: install Xcode Command Line Tools (macOS) or clang "
+        "(Linux/WSL: sudo apt install clang; Windows: winget install LLVM.LLVM)."
+    )
+
+
 def asm_lines(lines):
     # Assemble ARM64 source with Apple's assembler and return __text bytes only.
     asm_text = ".text\n.align 2\n" + "\n".join(lines) + "\n"
@@ -112,10 +149,7 @@ def asm_lines(lines):
         obj_path = Path(tmpdir) / "stub.o"
         asm_path.write_text(asm_text)
         cmd = [
-            "xcrun",
-            "--sdk",
-            "appletvos",
-            "clang",
+            *assembler_cmd(),
             "-c",
             "-target",
             "arm64-apple-tvos",
@@ -165,16 +199,126 @@ def restore_regs():
     return out
 
 
-def load_payload():
-    # Payload is source-of-truth JS kept in a dedicated file.
-    # Ignore full-line // comments so notes can live in inject.js without
+def strip_comment_lines(text):
+    # Ignore full-line // comments so notes can live in the JS files without
     # being embedded into the runtime payload.
-    text = Path(__file__).with_name("inject.js").read_text(encoding="ascii")
-    lines = [line for line in text.splitlines() if not line.lstrip().startswith("//")]
-    cleaned = "\n".join(lines).strip()
-    if not cleaned:
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//")).strip()
+
+
+def js_ascii(text):
+    # The payload is spliced into the page's scripts as bytes: keep it ASCII.
+    # Non-ASCII characters only appear in string, template and regex literals
+    # (and comments), where a \uXXXX escape means the same character. NUL
+    # would end C strings early.
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if code == 0:
+            out.append("\\u0000")
+        elif code < 0x80:
+            out.append(ch)
+        elif code <= 0xFFFF:
+            out.append(f"\\u{code:04x}")
+        else:
+            code -= 0x10000
+            out.append(f"\\u{0xD800 + (code >> 10):04x}\\u{0xDC00 + (code & 0x3FF):04x}")
+    return "".join(out)
+
+
+def load_payload(userscript=None):
+    # Payload is source-of-truth JS kept in dedicated files: inject.js, then
+    # EXTRA_SCRIPTS. userscript: (version, text) of the TizenTube userscript
+    # to build in as a fallback for when no CDN can be reached, or None.
+    here = Path(__file__).parent
+    parts = [strip_comment_lines((here / "inject.js").read_text(encoding="utf-8"))]
+    for name in EXTRA_SCRIPTS:
+        parts.append(strip_comment_lines((here / name).read_text(encoding="utf-8")))
+    js = "\n".join(parts)
+    if not parts[0]:
         raise ValueError("inject.js is empty")
-    return cleaned.encode("ascii")
+    for placeholder in (BUNDLED_PLACEHOLDER, BUNDLED_VERSION_PLACEHOLDER):
+        if js.count(placeholder) != 1:
+            raise ValueError(f"inject.js must contain exactly one line: {placeholder}")
+    if userscript:
+        version, text = userscript
+        js = js.replace(
+            BUNDLED_PLACEHOLDER,
+            "var runBundledUserScript = function () {\n"
+            f"/* TizenTube userscript {version}, npm package {USERSCRIPT_PACKAGE}. "
+            "Copyright Reis Can and the TizenTube contributors. License: GPL-3.0-only, "
+            "see TizenTube-LICENSE.txt in the app. Source: https://github.com/reisxd/TizenTube */\n"
+            f"{text}\n}};",
+        )
+        js = js.replace(BUNDLED_VERSION_PLACEHOLDER, f"var BUNDLED_USERSCRIPT_VERSION = {json.dumps(version)};")
+    return js_ascii(js).encode("ascii")
+
+
+def fetch_userscript(source="auto"):
+    # Returns (version, script text, license text) or None.
+    # source: "auto" (latest from the npm registry, else the last cached copy),
+    # "none", or the path of a userScript.js file.
+    if source == "none":
+        return None
+    if source != "auto":
+        path = Path(source)
+        # npm package layout: package/dist/userScript.js, package/LICENSE, package/package.json.
+        version, lic = "local", ""
+        for folder in (path.parent, path.parent.parent):
+            if (folder / "package.json").exists() and version == "local":
+                version = json.loads((folder / "package.json").read_text(encoding="utf-8")).get("version", "local")
+            if (folder / "LICENSE").exists() and not lic:
+                lic = (folder / "LICENSE").read_text(encoding="utf-8")
+        return version, path.read_text(encoding="utf-8"), lic
+    try:
+        def get(url):
+            with urllib.request.urlopen(url, timeout=60) as r:
+                return r.read()
+
+        meta = json.loads(get(NPM_REGISTRY + USERSCRIPT_PACKAGE.replace("/", "%2F") + "/latest"))
+        version = meta["version"]
+        with tarfile.open(fileobj=io.BytesIO(get(meta["dist"]["tarball"])), mode="r:gz") as tar:
+            text = tar.extractfile("package/" + meta.get("main", "dist/userScript.js")).read().decode("utf-8")
+            lic = tar.extractfile("package/LICENSE").read().decode("utf-8")
+        USERSCRIPT_CACHE.mkdir(parents=True, exist_ok=True)
+        (USERSCRIPT_CACHE / "userScript.js").write_text(text, encoding="utf-8")
+        (USERSCRIPT_CACHE / "LICENSE").write_text(lic, encoding="utf-8")
+        (USERSCRIPT_CACHE / "VERSION").write_text(version, encoding="utf-8")
+        return version, text, lic
+    except Exception as e:  # noqa: BLE001 - any network or format problem
+        cached = USERSCRIPT_CACHE / "userScript.js"
+        if cached.exists():
+            version = (USERSCRIPT_CACHE / "VERSION").read_text(encoding="utf-8").strip()
+            print(f"WARNING: npm registry unreachable ({e}); using cached TizenTube {version}", file=sys.stderr)
+            return version, cached.read_text(encoding="utf-8"), (USERSCRIPT_CACHE / "LICENSE").read_text(encoding="utf-8")
+        print(f"WARNING: npm registry unreachable ({e}); building WITHOUT the built-in TizenTube copy", file=sys.stderr)
+        return None
+
+
+def add_payload_segment(data, payload):
+    # Adds a read-only segment holding payload (before __LINKEDIT; existing
+    # segments keep their addresses). Returns (new binary bytes, payload VA).
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src = Path(tmpdir) / "in.macho"
+        dst = Path(tmpdir) / "out.macho"
+        src.write_bytes(data)
+        binary = lief.parse(str(src))
+        if binary.get_segment(PAYLOAD_SEGMENT):
+            raise ValueError(f"binary already has a {PAYLOAD_SEGMENT} segment (already patched?)")
+        text_before = (binary.get_section("__text").virtual_address, binary.get_section("__text").offset)
+        seg = lief.MachO.SegmentCommand(PAYLOAD_SEGMENT, list(payload))
+        seg.init_protection = 1  # VM_PROT_READ
+        seg.max_protection = 1
+        binary.add(seg)
+        binary.write(str(dst))
+        out = bytearray(dst.read_bytes())
+        check = lief.parse(str(dst))
+        text = check.get_section("__text")
+        if (text.virtual_address, text.offset) != text_before:
+            raise ValueError("adding the payload segment moved __text")
+        new_seg = check.get_segment(PAYLOAD_SEGMENT)
+        if bytes(new_seg.content[: len(payload)]) != payload:
+            raise ValueError("payload segment content mismatch")
+        return out, new_seg.virtual_address
 
 
 def parse_macho_info(data):
@@ -260,6 +404,10 @@ def resolve_stub_va(info, symbol_name):
     raise ValueError(f"stub not found for symbol {symbol_name}")
 
 
+class PaddingFull(ValueError):
+    pass
+
+
 class Allocator:
     # Tiny bump allocator for header padding region.
     def __init__(self, start, end):
@@ -271,7 +419,7 @@ class Allocator:
         off = self.cursor
         self.cursor += size
         if self.cursor > self.end:
-            raise ValueError("patch region out of space")
+            raise PaddingFull("patch region out of space")
         return off
 
 
@@ -413,7 +561,23 @@ def build_stub(kind, stub_va, addrs, orig_ins, enable_printf_logs):
     return asm_lines(lines)
 
 
-def patch_binary(data, enable_printf_logs=False):
+def patch_binary_auto(data, js, enable_printf_logs=False):
+    # Puts everything in the __TEXT header padding when it fits (like the
+    # original MuTube). A bigger payload (built-in userscript, extras) goes to
+    # a new read-only segment instead. Returns (patched binary, patch list).
+    try:
+        out = bytearray(data)
+        return out, patch_binary(out, js, enable_printf_logs=enable_printf_logs)
+    except PaddingFull:
+        pass
+    out, payload_va = add_payload_segment(bytes(data), js + b"\0")
+    print(f"Payload ({len(js)} bytes) placed in new segment {PAYLOAD_SEGMENT} at {hex(payload_va)}")
+    return out, patch_binary(out, js, enable_printf_logs=enable_printf_logs, payload_va=payload_va)
+
+
+def patch_binary(data, js, enable_printf_logs=False, payload_va=None):
+    # js: payload bytes. payload_va: VA where it already is (new segment), or
+    # None to store it in the header padding.
     info = parse_macho_info(data)
     start, end = info["header_end"], info["text_off"]
     if start >= end:
@@ -425,11 +589,10 @@ def patch_binary(data, enable_printf_logs=False):
         data[off:off + len(blob)] = blob
         return off
 
-    js = load_payload()
-    # Embed runtime strings and payload in __TEXT header padding.
+    # Embed runtime strings (and payload, unless it has its own segment) in
+    # __TEXT header padding.
     offs = {
         "yttv": put(YTTV_NEEDLE + b"\0"),
-        "inject": put(js + b"\0"),
         "csp": put(CSP_PREFIX + b"\0"),
         "vp9_profile2_full": put(b"vp09.02\0"),
         "vp9_profile2_short": put(b"vp9.2\0"),
@@ -445,10 +608,14 @@ def patch_binary(data, enable_printf_logs=False):
             "log_csp_entry": put(LOG_CSP_ENTRY + b"\0"),
             "log_csp_inject": put(LOG_CSP_INJECT + b"\0"),
         }
-    alloc.alloc(0, 16)
 
     f2v = lambda off: info["text_seg_va"] + (off - info["text_seg_off"])
+    if payload_va is None:
+        offs["inject"] = put(js + b"\0")
+    alloc.alloc(0, 16)
     addrs = {k: f2v(v) for k, v in offs.items()}
+    if payload_va is not None:
+        addrs["inject"] = payload_va
     addrs |= {
         "yttv_len": len(YTTV_NEEDLE),
         "inject_len": len(js),
@@ -523,21 +690,100 @@ def patch_binary(data, enable_printf_logs=False):
     return out
 
 
-def patch_ipa(in_path, out_path, enable_printf_logs=False):
-    # Replace only app binary inside IPA; preserve all other entries.
+def strip_supported_devices(raw):
+    """Drop UISupportedDevices from Info.plist so the IPA installs on any tvOS device
+    (the stock app only lists the Apple TV 4K 1st/2nd gen, which blocks Apple TV HD).
+    Returns (new_bytes, removed_value_or_None). Everything else in the plist is kept."""
+    before = plistlib.loads(raw)
+    if "UISupportedDevices" not in before:
+        return raw, None
+    removed = before["UISupportedDevices"]
+    if raw.lstrip().startswith(b"<?xml"):
+        # Textual edit keeps the rest of the XML byte-identical.
+        out = re.sub(
+            rb"[ \t]*<key>UISupportedDevices</key>\s*<array>.*?</array>[ \t]*\r?\n?",
+            b"",
+            raw,
+            count=1,
+            flags=re.S,
+        )
+    else:
+        stripped = dict(before)
+        stripped.pop("UISupportedDevices")
+        out = plistlib.dumps(stripped, fmt=plistlib.FMT_BINARY)
+    expected = dict(before)
+    expected.pop("UISupportedDevices")
+    if plistlib.loads(out) != expected:
+        raise ValueError("Info.plist edit changed more than UISupportedDevices")
+    return out, removed
+
+
+def check_encryption(data):
+    # A store IPA's binary is encrypted (FairPlay): it must be decrypted first.
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "input.macho"
+        path.write_bytes(data)
+        binary = lief.parse(str(path))
+    for cmd in binary.commands:
+        if type(cmd).__name__ == "EncryptionInfo" and getattr(cmd, "crypt_id", 0):
+            raise SystemExit(
+                "The YouTube binary in this IPA is encrypted (cryptid=1). "
+                "Use a decrypted IPA of YouTube " + SUPPORTED_VERSION + "."
+            )
+
+
+def patch_ipa(in_path, out_path, enable_printf_logs=False, keep_supported_devices=False, userscript_source="auto"):
+    # Replace the app binary (and strip UISupportedDevices from Info.plist); preserve all other entries.
+    # With a built-in userscript, also add its license to the app bundle.
     with zipfile.ZipFile(in_path, "r") as zin:
         infos = zin.infolist()
         bin_info = next((i for i in infos if i.filename.endswith("/YouTubeUnstable")), None)
         if not bin_info:
-            raise ValueError("YouTubeUnstable binary not found in IPA")
+            raise SystemExit("YouTubeUnstable binary not found: this is not a YouTube (Apple TV) IPA.")
+        plist_info = next((i for i in infos if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", i.filename)), None)
+        app_dir = bin_info.filename.rsplit("/", 1)[0]
 
-        binary = bytearray(zin.read(bin_info.filename))
-        meta = patch_binary(binary, enable_printf_logs=enable_printf_logs)
+        if plist_info:
+            version = plistlib.loads(zin.read(plist_info.filename)).get("CFBundleShortVersionString", "?")
+            print("YouTube version:", version)
+            if version != SUPPORTED_VERSION:
+                raise SystemExit(
+                    f"This IPA is YouTube {version}; MuTube's patches only fit YouTube {SUPPORTED_VERSION}."
+                )
 
-        with zipfile.ZipFile(out_path, "w") as zout:
+        binary = bytes(zin.read(bin_info.filename))
+        check_encryption(binary)
+
+        userscript = fetch_userscript(userscript_source)
+        if userscript:
+            print(f"Built-in TizenTube userscript: {userscript[0]} ({len(userscript[1])} chars)")
+        else:
+            print("Built-in TizenTube userscript: none")
+        js = load_payload((userscript[0], userscript[1]) if userscript else None)
+        binary, meta = patch_binary_auto(binary, js, enable_printf_logs=enable_printf_logs)
+
+        new_plist = None
+        if plist_info and not keep_supported_devices:
+            new_plist, removed = strip_supported_devices(zin.read(plist_info.filename))
+            if removed is not None:
+                print("Info.plist: removed UISupportedDevices", removed)
+
+        with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zout:
             for info in infos:
-                payload = binary if info.filename == bin_info.filename else zin.read(info.filename)
+                if info.filename == bin_info.filename:
+                    payload = binary
+                elif new_plist is not None and info.filename == plist_info.filename:
+                    payload = new_plist
+                else:
+                    payload = zin.read(info.filename)
                 zout.writestr(info, payload)
+            if userscript and userscript[2]:
+                zout.writestr(
+                    app_dir + "/TizenTube-LICENSE.txt",
+                    f"The TizenTube userscript {userscript[0]} (https://github.com/reisxd/TizenTube) "
+                    "is built into this app.\n\n" + userscript[2],
+                    zipfile.ZIP_DEFLATED,
+                )
     return meta
 
 
@@ -550,9 +796,27 @@ def main():
         action="store_true",
         help="enable MUTUBE_* printf logs in hook stubs (disabled by default)",
     )
+    ap.add_argument(
+        "--keep-supported-devices",
+        action="store_true",
+        help="leave UISupportedDevices in Info.plist (by default it is removed so Apple TV HD can install)",
+    )
+    ap.add_argument(
+        "--userscript",
+        default="auto",
+        help="TizenTube userscript to build in, run when no CDN can be reached: "
+        "'auto' (latest from the npm registry, else the last cached copy; default), "
+        "'none', or the path of a userScript.js",
+    )
     args = ap.parse_args()
 
-    meta = patch_ipa(args.inp, args.outp, enable_printf_logs=args.enable_printf_logs)
+    meta = patch_ipa(
+        args.inp,
+        args.outp,
+        enable_printf_logs=args.enable_printf_logs,
+        keep_supported_devices=args.keep_supported_devices,
+        userscript_source=args.userscript,
+    )
     print("Patched IPA written to:", args.outp)
     for entry in meta:
         print("Patch:", entry["name"])

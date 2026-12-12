@@ -5,9 +5,51 @@
 // YouTube does detect spoofing by checking nonsensical values for height/width so maybe that affects something?
 // HDR still does not work, but at least 4k works now.
 //
+// 4K60 cap (test build): stripping width/height hides every size limit from the native capability
+// check, and the native HDR patches also lift Google's 4K60 rejection. On devices that decode VP9
+// in software and are too slow for 4K60 (Apple TV 4K 1st gen, AppleTV6-2) the video then falls
+// behind the audio. Google's own limit for that device is 1440p at any fps, or above 1440p at
+// 30fps or less. So unless the device is a known-fast model (2nd gen AppleTV11-1, 3rd gen
+// AppleTV14-1), refuse formats above 2560x1440 that are over 30fps or have no framerate given.
+// Native patches are left alone, they are fine on the 3rd gen.
+//
+// HDR cap: HDR is VP9 profile 2 (vp09.02, 10-bit), which is heavier to decode in software than
+// SDR. The native vp09.02 hook skips every size/fps check, so on a slow box HDR above 1080p is
+// refused when it is over 30fps (measured on a 1st gen: 1080p60 HDR, 1440p30 HDR and 4K30 HDR
+// play, 1440p60 HDR stutters and drifts from the audio). BLOCK_4K_HDR also refuses HDR above
+// 1440p entirely, for people who see hitches at 4K30 HDR.
+//
+// Apple TV HD (AppleTV5-3, A8, 1080p max): no hardware VP9, and Google's own native code only
+// allows software VP9 up to 1080p at 30fps or less, or 720p at any fps, on boxes that are not
+// the 4K 1st gen. We mirror that for VP9 formats. H.264 is left alone (hardware decoded).
+//
+// AVOID_AV1 refuses AV1 (av01) formats, which every Apple TV decodes in software.
+//
+// SHOW_BANNER prints the cap state and the user agent for 15 seconds after load. Detection is
+// confirmed on Apple TV HD (AppleTV5-3), 4K 1st gen (AppleTV6-2) and 4K 3rd gen (AppleTV14-1),
+// so by default it only shows on models it does not recognise. Set it to true to force it.
+//
 (function () {
 if (document.mutube) return;
 document.mutube = true;
+
+var BLOCK_4K_HDR = false;
+// No Apple TV decodes AV1 in hardware: refuse av01 formats so YouTube picks
+// VP9 or H.264 instead (same choice as the TizenTube Cobalt Android fork,
+// which prefers hardware VP9 over the software AV1 decoder).
+var AVOID_AV1 = true;
+var ua = navigator.userAgent || '';
+var fastBox = /AppleTV(11|14)[-,]1/.test(ua);
+var hdBox = /AppleTV5[-,]3/.test(ua);
+var capOn = !fastBox;
+var SHOW_BANNER = !/AppleTV(5[-,]3|6[-,]2|11[-,]1|14[-,]1)/.test(ua);
+// Read by extras.js (debug overlay).
+window.__mutubeState = {
+  model: (/AppleTV\d+[-,]\d+/.exec(ua) || ['?'])[0],
+  capOn: capOn,
+  hdBox: hdBox,
+  avoidAv1: AVOID_AV1
+};
 
 // Cobalt goes straight from readyState "loading" to "complete" without ever firing
 // DOMContentLoaded. TizenTube is injected while still "loading", so its modules that
@@ -17,29 +59,170 @@ document.mutube = true;
 var dclFired = false;
 document.addEventListener('DOMContentLoaded', function () { dclFired = true; });
 window.addEventListener('load', function () {
-  if (dclFired) return;
-  document.dispatchEvent(new Event('DOMContentLoaded'));
-  window.dispatchEvent(new Event('DOMContentLoaded'));
+  if (!dclFired) {
+    document.dispatchEvent(new Event('DOMContentLoaded'));
+    window.dispatchEvent(new Event('DOMContentLoaded'));
+  }
+  if (SHOW_BANNER && document.body) {
+    var d = document.createElement('div');
+    d.style.cssText = 'position:fixed;left:40px;bottom:40px;right:40px;z-index:2147483647;background:#000;color:#fff;font:26px monospace;padding:14px;word-break:break-all;opacity:0.9';
+    d.textContent = 'MuTube: ' + (hdBox ? 'CAP ON (Apple TV HD rules)' : (capOn ? 'CAP ON (4K60 blocked)' : 'CAP OFF')) + ' | ' + ua;
+    document.body.appendChild(d);
+    setTimeout(function () { if (d.parentNode) d.parentNode.removeChild(d); }, 15000);
+  }
 });
 
-var script = document.createElement('script');
-script.src = "https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js?v=" + Date.now();
-script.async = true;
-document.head.appendChild(script);
+// Load the TizenTube userscript from the first source that works: jsDelivr's
+// main CDN, then its Fastly and G-Core CDNs (they keep working when one of
+// them is down or blocked), then unpkg, which serves the same npm package from
+// other servers. If none works (outage, DNS filter, no network yet), run the
+// copy built into the app by patcher.py (runBundledUserScript, null when the
+// IPA was built without it). A source is only abandoned on its error event:
+// moving on after a timeout could run the userscript twice if the slow source
+// answered later. The hosts are allowed through the page CSP by patcher.py.
+//
+// The cache-busting token changes every 6 hours instead of at every launch,
+// so the userscript can come from the HTTP cache: a new TizenTube release
+// reaches the box at most 6 hours later.
+var runBundledUserScript = null;
+var BUNDLED_USERSCRIPT_VERSION = '';
+var userScriptToken = String(Math.floor(Date.now() / 21600000));
+var userScriptPath = '/npm/@foxreis/tizentube/dist/userScript.js?v=' + userScriptToken;
+var userScriptSources = [
+  'https://cdn.jsdelivr.net' + userScriptPath,
+  'https://fastly.jsdelivr.net' + userScriptPath,
+  'https://gcore.jsdelivr.net' + userScriptPath,
+  'https://unpkg.com/@foxreis/tizentube/dist/userScript.js?v=' + userScriptToken
+];
+window.__mutubeUserScriptSource = '';
 
-const originalIsTypeSupported = window.MediaSource.isTypeSupported.bind(window.MediaSource);
+function showMessage(text, ms) {
+  var show = function () {
+    var d = document.createElement('div');
+    d.style.cssText = 'position:fixed;left:40px;top:40px;right:40px;z-index:2147483647;background:#300;color:#fff;font:26px sans-serif;padding:14px;opacity:0.92';
+    d.textContent = text;
+    (document.body || document.documentElement).appendChild(d);
+    setTimeout(function () { if (d.parentNode) d.parentNode.removeChild(d); }, ms);
+  };
+  if (document.body) show(); else window.addEventListener('load', show);
+}
 
-window.MediaSource.isTypeSupported = function(mimeType) {
-  const parts = mimeType
-    .split(';')
-    .map(part => part.trim())
-    .filter(part => part);
+function runBundled() {
+  if (window.__mutubeUserScriptSource) return;
+  if (typeof runBundledUserScript !== 'function') {
+    console.error('MuTube: the TizenTube userscript could not be downloaded and this IPA has no built-in copy.');
+    showMessage('MuTube: TizenTube could not be downloaded (jsDelivr and unpkg are unreachable) and this IPA has no built-in copy.', 20000);
+    return;
+  }
+  console.warn('MuTube: no download source worked, running the built-in TizenTube ' + BUNDLED_USERSCRIPT_VERSION);
+  window.__mutubeUserScriptSource = 'built-in ' + BUNDLED_USERSCRIPT_VERSION;
+  try {
+    runBundledUserScript();
+  } catch (e) {
+    console.error('MuTube: the built-in TizenTube userscript failed', e);
+  }
+}
 
-  const filtered = parts.filter(part => {
-    return !(part.startsWith('width=') || part.startsWith('height='));
+function loadUserScript(index) {
+  if (index >= userScriptSources.length) {
+    runBundled();
+    return;
+  }
+  var url = userScriptSources[index];
+  var script = document.createElement('script');
+  var done = false;
+  var next = function () {
+    if (done) return;
+    done = true;
+    console.warn('MuTube: TizenTube userscript could not be loaded from ' + url);
+    if (script.parentNode) script.parentNode.removeChild(script);
+    loadUserScript(index + 1);
+  };
+  script.addEventListener('error', next);
+  script.addEventListener('load', function () {
+    if (done) return;
+    done = true;
+    window.__mutubeUserScriptSource = url.replace(/^https:\/\/([^\/]+).*$/, '$1');
   });
+  script.async = true;
+  try {
+    script.src = url;
+    (document.head || document.documentElement).appendChild(script);
+  } catch (e) {
+    next();
+  }
+}
+loadUserScript(0);
 
-  const cleaned = filtered.join('; ');
+// Dim Cobalt's video and caption planes without applying opacity to their
+// parent, which blanks the paused video when the parent is composited.
+var dimOverlayTimer = setInterval(function () {
+  var container = document.getElementById('container');
+  if (!container || !document.documentElement) return;
+
+  var overlay = document.createElement('div');
+  overlay.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:#000;opacity:0;pointer-events:none;z-index:2147483646;';
+  document.documentElement.appendChild(overlay);
+
+  var style = container.style;
+  var stylePrototype = Object.getPrototypeOf(style);
+  var originalSetProperty = stylePrototype.setProperty;
+  stylePrototype.setProperty = function (name, value, priority) {
+    if (this === style && name === 'opacity') {
+      var containerOpacity = parseFloat(value);
+      if (isFinite(containerOpacity)) {
+        overlay.style.opacity = String(Math.max(0, Math.min(1, 1 - containerOpacity)));
+        return originalSetProperty.call(this, name, '1', priority);
+      }
+    }
+    return originalSetProperty.apply(this, arguments);
+  };
+
+  var initialOpacity = parseFloat(window.getComputedStyle(container).opacity);
+  if (isFinite(initialOpacity) && initialOpacity < 1) {
+    overlay.style.opacity = String(1 - initialOpacity);
+    originalSetProperty.call(style, 'opacity', '1', 'important');
+  }
+
+  clearInterval(dimOverlayTimer);
+}, 250);
+
+var originalIsTypeSupported = window.MediaSource.isTypeSupported.bind(window.MediaSource);
+
+window.MediaSource.isTypeSupported = function (mimeType) {
+  var parts = mimeType
+    .split(';')
+    .map(function (p) { return p.trim(); })
+    .filter(function (p) { return p; });
+
+  if (capOn) {
+    var w = 0, h = 0, fps = 0;
+    parts.forEach(function (p) {
+      var kv = p.split('=');
+      if (kv.length === 2) {
+        var v = parseFloat(kv[1].replace(/"/g, ''));
+        if (kv[0] === 'width') w = v;
+        else if (kv[0] === 'height') h = v;
+        else if (kv[0] === 'framerate') fps = v;
+      }
+    });
+    if ((w > 2560 || h > 1440) && (!fps || fps > 30)) return false;
+    if (hdBox && (mimeType.indexOf('vp09') !== -1 || mimeType.indexOf('vp9') !== -1)) {
+      var ok720 = w <= 1280 && h <= 720;
+      var ok1080 = w <= 1920 && h <= 1080 && fps > 0 && fps <= 30;
+      if (!(ok720 || ok1080)) return false;
+    }
+    if (mimeType.indexOf('vp09.02') !== -1) {
+      if ((w > 1920 || h > 1080) && (!fps || fps > 30)) return false;
+      if (BLOCK_4K_HDR && (w > 2560 || h > 1440)) return false;
+    }
+  }
+
+  if (AVOID_AV1 && /av01/i.test(mimeType)) return false;
+
+  var cleaned = parts
+    .filter(function (p) { return !(p.indexOf('width=') === 0 || p.indexOf('height=') === 0); })
+    .join('; ');
   return originalIsTypeSupported(cleaned);
 };
 })();

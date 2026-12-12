@@ -17,7 +17,7 @@ endif
 .PHONY: all
 all: $(OUTPUT_IPA)
 
-$(OUTPUT_IPA): $(YOUTUBE_IPA) patcher.py inject.js
+$(OUTPUT_IPA): $(YOUTUBE_IPA) patcher.py inject.js extras.js
 	uv run patcher.py --in $(YOUTUBE_IPA) --out $(OUTPUT_IPA) $(PATCHER_FLAGS)
 
 .PHONY: clean

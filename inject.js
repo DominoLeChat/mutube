@@ -23,6 +23,8 @@
 // allows software VP9 up to 1080p at 30fps or less, or 720p at any fps, on boxes that are not
 // the 4K 1st gen. We mirror that for VP9 formats. H.264 is left alone (hardware decoded).
 //
+// AVOID_AV1 refuses AV1 (av01) formats, which every Apple TV decodes in software.
+//
 // SHOW_BANNER prints the cap state and the user agent for 15 seconds after load. Detection is
 // confirmed on Apple TV HD (AppleTV5-3), 4K 1st gen (AppleTV6-2) and 4K 3rd gen (AppleTV14-1),
 // so by default it only shows on models it does not recognise. Set it to true to force it.
@@ -32,11 +34,22 @@ if (document.mutube) return;
 document.mutube = true;
 
 var BLOCK_4K_HDR = false;
+// No Apple TV decodes AV1 in hardware: refuse av01 formats so YouTube picks
+// VP9 or H.264 instead (same choice as the TizenTube Cobalt Android fork,
+// which prefers hardware VP9 over the software AV1 decoder).
+var AVOID_AV1 = true;
 var ua = navigator.userAgent || '';
 var fastBox = /AppleTV(11|14)[-,]1/.test(ua);
 var hdBox = /AppleTV5[-,]3/.test(ua);
 var capOn = !fastBox;
 var SHOW_BANNER = !/AppleTV(5[-,]3|6[-,]2|11[-,]1|14[-,]1)/.test(ua);
+// Read by extras.js (debug overlay).
+window.__mutubeState = {
+  model: (/AppleTV\d+[-,]\d+/.exec(ua) || ['?'])[0],
+  capOn: capOn,
+  hdBox: hdBox,
+  avoidAv1: AVOID_AV1
+};
 
 // Cobalt goes straight from readyState "loading" to "complete" without ever firing
 // DOMContentLoaded. TizenTube is injected while still "loading", so its modules that
@@ -59,10 +72,87 @@ window.addEventListener('load', function () {
   }
 });
 
-var script = document.createElement('script');
-script.src = "https://cdn.jsdelivr.net/npm/@foxreis/tizentube/dist/userScript.js?v=" + Date.now();
-script.async = true;
-document.head.appendChild(script);
+// Load the TizenTube userscript from the first source that works: jsDelivr's
+// main CDN, then its Fastly and G-Core CDNs (they keep working when one of
+// them is down or blocked), then unpkg, which serves the same npm package from
+// other servers. If none works (outage, DNS filter, no network yet), run the
+// copy built into the app by patcher.py (runBundledUserScript, null when the
+// IPA was built without it). A source is only abandoned on its error event:
+// moving on after a timeout could run the userscript twice if the slow source
+// answered later. The hosts are allowed through the page CSP by patcher.py.
+//
+// The cache-busting token changes every 6 hours instead of at every launch,
+// so the userscript can come from the HTTP cache: a new TizenTube release
+// reaches the box at most 6 hours later.
+var runBundledUserScript = null;
+var BUNDLED_USERSCRIPT_VERSION = '';
+var userScriptToken = String(Math.floor(Date.now() / 21600000));
+var userScriptPath = '/npm/@foxreis/tizentube/dist/userScript.js?v=' + userScriptToken;
+var userScriptSources = [
+  'https://cdn.jsdelivr.net' + userScriptPath,
+  'https://fastly.jsdelivr.net' + userScriptPath,
+  'https://gcore.jsdelivr.net' + userScriptPath,
+  'https://unpkg.com/@foxreis/tizentube/dist/userScript.js?v=' + userScriptToken
+];
+window.__mutubeUserScriptSource = '';
+
+function showMessage(text, ms) {
+  var show = function () {
+    var d = document.createElement('div');
+    d.style.cssText = 'position:fixed;left:40px;top:40px;right:40px;z-index:2147483647;background:#300;color:#fff;font:26px sans-serif;padding:14px;opacity:0.92';
+    d.textContent = text;
+    (document.body || document.documentElement).appendChild(d);
+    setTimeout(function () { if (d.parentNode) d.parentNode.removeChild(d); }, ms);
+  };
+  if (document.body) show(); else window.addEventListener('load', show);
+}
+
+function runBundled() {
+  if (window.__mutubeUserScriptSource) return;
+  if (typeof runBundledUserScript !== 'function') {
+    console.error('MuTube: the TizenTube userscript could not be downloaded and this IPA has no built-in copy.');
+    showMessage('MuTube: TizenTube could not be downloaded (jsDelivr and unpkg are unreachable) and this IPA has no built-in copy.', 20000);
+    return;
+  }
+  console.warn('MuTube: no download source worked, running the built-in TizenTube ' + BUNDLED_USERSCRIPT_VERSION);
+  window.__mutubeUserScriptSource = 'built-in ' + BUNDLED_USERSCRIPT_VERSION;
+  try {
+    runBundledUserScript();
+  } catch (e) {
+    console.error('MuTube: the built-in TizenTube userscript failed', e);
+  }
+}
+
+function loadUserScript(index) {
+  if (index >= userScriptSources.length) {
+    runBundled();
+    return;
+  }
+  var url = userScriptSources[index];
+  var script = document.createElement('script');
+  var done = false;
+  var next = function () {
+    if (done) return;
+    done = true;
+    console.warn('MuTube: TizenTube userscript could not be loaded from ' + url);
+    if (script.parentNode) script.parentNode.removeChild(script);
+    loadUserScript(index + 1);
+  };
+  script.addEventListener('error', next);
+  script.addEventListener('load', function () {
+    if (done) return;
+    done = true;
+    window.__mutubeUserScriptSource = url.replace(/^https:\/\/([^\/]+).*$/, '$1');
+  });
+  script.async = true;
+  try {
+    script.src = url;
+    (document.head || document.documentElement).appendChild(script);
+  } catch (e) {
+    next();
+  }
+}
+loadUserScript(0);
 
 // Dim Cobalt's video and caption planes without applying opacity to their
 // parent, which blanks the paused video when the parent is composited.
@@ -127,6 +217,8 @@ window.MediaSource.isTypeSupported = function (mimeType) {
       if (BLOCK_4K_HDR && (w > 2560 || h > 1440)) return false;
     }
   }
+
+  if (AVOID_AV1 && /av01/i.test(mimeType)) return false;
 
   var cleaned = parts
     .filter(function (p) { return !(p.indexOf('width=') === 0 || p.indexOf('height=') === 0); })
